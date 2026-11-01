@@ -231,6 +231,7 @@
     padding:8px 14px;
     border-radius:8px;
   }
+  .chain .step.fail{color:var(--rust); border-color:var(--rust);}
   .chain .arrow{color:var(--brown); font-size:14px;}
 
   /* ---------- animated circuit ---------- */
@@ -534,6 +535,7 @@
   .ledger-row .lc{color:var(--tan); font-weight:700; min-width:12px; text-align:center;}
   .ledger-row .li{color:var(--muted);}
   .ledger-row .lv{color:var(--teal);}
+  .ledger-row .lm{color:var(--rust);}
 
   @media (max-width:760px){
     .chatgrid{grid-template-columns:1fr;}
@@ -602,7 +604,7 @@
       <div class="section-head">
         <div class="num">01 — live circuit</div>
         <h2>Communicate using a quantum circuit</h2>
-        <p>Each character is a lookup from the 80-state table (frequency-ordered lowercase, digits &  punctuation), converted to base-3, and prepared on <span class="mono" style="color:var(--tan)">b,c,d,e</span>. Every send opens with a qutrit Bell-state key exchange across the relay — flip the toggle below to <span class="mono" style="color:var(--tan)">eve</span> and watch the QBER bar catch the intercept before a single character crosses.</p>
+        <p>Real char → index → trit encoding, run in-browser: each character is looked up in the 80-state table (frequency-ordered lowercase, digits, punctuation), converted to base-3, and prepared on <span class="mono" style="color:var(--tan)">b,c,d,e</span>. Every send opens with a qutrit Bell-state key exchange across the relay — flip the toggle below to <span class="mono" style="color:var(--tan)">eve</span> and watch the QBER bar catch the intercept before a single character crosses. Then the relay's Bell-swap has to herald: switch the link to <span class="mono" style="color:var(--tan)">lossy</span> and watch the sender fall into the FAIL → RETRY loop.</p>
       </div>
 
       <div class="chatgrid">
@@ -619,6 +621,10 @@
           <div class="mode-toggle" id="eve-toggle">
             <button type="button" class="mode-btn active" data-eve="off" onclick="setEavesdropper(false)">clean</button>
             <button type="button" class="mode-btn" data-eve="on" onclick="setEavesdropper(true)">eve</button>
+          </div>
+          <div class="mode-toggle" id="loss-toggle">
+            <button type="button" class="mode-btn active" data-loss="off" onclick="setLossy(false)">normal</button>
+            <button type="button" class="mode-btn" data-loss="on" onclick="setLossy(true)">lossy</button>
           </div>
           <div class="server-node small"><span>relay</span></div>
           <div class="qber-row" style="width:100%; margin-bottom:0;">
@@ -655,7 +661,7 @@
       </div>
 
       <div class="ledger-wrap">
-        <div class="ledger-title">vector ledger — last message sent</div>
+        <div class="ledger-title">vector ledger — last message sent · trit vector, then m1m2 correction bits per trit (demo values)</div>
         <div class="ledger" id="ledger"></div>
       </div>
     </div>
@@ -687,6 +693,15 @@
           </div>
           <div style="display:flex; gap:18px; margin-top:10px; flex-wrap:wrap;">
             <div class="chain" style="flex-wrap:wrap; row-gap:10px;">
+              <div class="arrow">↻</div>
+              <div class="step">SEND_ATTEMPT</div><div class="arrow">→</div>
+              <div class="step fail">SEND_HERALD_FAIL</div><div class="arrow">→</div>
+              <div class="step fail">SEND_RETRY</div><div class="arrow">→</div>
+              <div class="step">SEND_ATTEMPT</div>
+            </div>
+          </div>
+          <div style="display:flex; gap:18px; margin-top:10px; flex-wrap:wrap;">
+            <div class="chain" style="flex-wrap:wrap; row-gap:10px;">
               <div class="arrow">↳</div>
               <div class="step">RECEIVE</div><div class="arrow">→</div>
               <div class="step">AWAITING_ACK_RECV</div><div class="arrow">→</div>
@@ -697,7 +712,7 @@
               <div class="step">DELETE</div>
             </div>
           </div>
-          <p style="color:var(--muted); font-size:14px; margin-top:18px; line-height:1.6;">The WRITE branch is the send path, the RECEIVE branch is the receive path. Both Alice and Bob carry the same tree and walk whichever branch fits their role for that message — either party can write, encrypt, send, receive, decrypt, read, and store. Every transition is exactly one qutrit flip (cyclic mod-3). The SEND_HERALD_OK and AWAITING_ACK_RECV steps are placeholders for the teleportation-relay Bell-swap measurement and classical correction bits — not yet wired to a real herald outcome.</p>
+          <p style="color:var(--muted); font-size:14px; margin-top:18px; line-height:1.6;">The WRITE branch is the send path, the RECEIVE branch is the receive path. Both Alice and Bob carry the same tree and walk whichever branch fits their role for that message — either party can write, encrypt, send, receive, decrypt, read, and store. Every transition is exactly one qutrit flip, +1 cyclic mod-3. A failed herald can't step straight back from SEND_HERALD_FAIL (2,1,2) to SEND_ATTEMPT (2,1,1) — that's a −1 — so it passes through SEND_RETRY (2,1,0) and k rolls 2→0→1. In the Python chain (<span class="mono">qchat_full_chain.py</span>) the relay runs a real Bell-swap: SEND_HERALD_OK means every measurement clicked, and Bob can't leave AWAITING_ACK_RECV until the (m1,m2) correction bits arrive; he then applies Z<sup>2m1</sup> → X<sup>2m2</sup> → N before DECRYPT. This page animates the same states, but the herald is a random draw and the correction bits are demo values, not a simulated measurement.</p>
         </div>
         <div>
           <h3 style="color:var(--tan); font-size:18px; margin-bottom:14px;">Tier classifier — I</h3>
@@ -713,6 +728,7 @@
       <div class="circuit-wrap">
         <div class="circuit-tabs">
           <button class="circuit-tab active" data-branch="send" onclick="setCircuitBranch('send')">send path</button>
+          <button class="circuit-tab" data-branch="retry" onclick="setCircuitBranch('retry')">herald retry</button>
           <button class="circuit-tab" data-branch="receive" onclick="setCircuitBranch('receive')">receive path</button>
         </div>
         <div class="circuit-svg-box">
@@ -735,6 +751,13 @@
         {name:'SEND_ATTEMPT', ijk:[2,1,1], flip:0},
         {name:'SEND_HERALD_OK', ijk:[2,2,1], flip:1},
         {name:'SEND_COMPLETE', ijk:[2,2,2], flip:2},
+      ],
+      // failed herald: every hop is k+1 (2 -> 0 -> 1 is cyclic)
+      retry: [
+        {name:'SEND_ATTEMPT', ijk:[2,1,1], flip:null},
+        {name:'SEND_HERALD_FAIL', ijk:[2,1,2], flip:2},
+        {name:'SEND_RETRY', ijk:[2,1,0], flip:2},
+        {name:'SEND_ATTEMPT', ijk:[2,1,1], flip:2},
       ],
       receive: [
         {name:'OFF', ijk:[0,0,0], flip:null},
@@ -790,7 +813,7 @@
 
       // gate boxes: one per wire per step (after the first), highlighting the flipped wire
       steps.forEach((s, idx) => {
-        if(idx === 0) return; // OFF has no incoming gate
+        if(idx === 0) return; // first step has no incoming gate
         const isActive = idx === step;
         WIRES.forEach((w, wi) => {
           const y = top + wi*wireGap;
@@ -875,15 +898,16 @@ typeBoot();
 // ---- ijk odometer: cycling the real confirmed op chain vectors ----
 const ops = ["WRITE","ENCRYPT","SEND_ATTEMPT","SEND_HERALD_OK","SEND_COMPLETE",
              "RECEIVE","AWAITING_ACK_RECV","RECEIVE_CONFIRMED","DECRYPT","READ","STORE","DELETE"];
-// confirmed state assignments from the unified IJK tree (0/1/2 basis, cyclic mod-3).
-// OFF -> ON_SCAN is the branch point: WRITE branch is the send path (now
-// routed through the teleportation-relay herald/ack sub-states),
-// RECEIVE branch is the receive path (same treatment). Either party can
-// walk either branch.
+// confirmed state assignments from the unified IJK tree (0/1/2 basis, cyclic mod-3),
+// same as qchat_full_chain.py STATES. OFF -> ON_SCAN is the branch point: WRITE
+// branch is the send path, RECEIVE branch is the receive path. A failed herald
+// loops SEND_ATTEMPT -> SEND_HERALD_FAIL -> SEND_RETRY -> SEND_ATTEMPT (all k+1).
+// Either party can walk either branch.
 const IJK = {
-  OFF:[0,0,0], "ON/SCAN":[1,0,0],
+  OFF:[0,0,0], ON_SCAN:[1,0,0],
   WRITE:[1,1,0], ENCRYPT:[1,1,1],
   SEND_ATTEMPT:[2,1,1], SEND_HERALD_OK:[2,2,1], SEND_COMPLETE:[2,2,2],
+  SEND_HERALD_FAIL:[2,1,2], SEND_RETRY:[2,1,0],
   RECEIVE:[1,0,1], AWAITING_ACK_RECV:[2,0,1], RECEIVE_CONFIRMED:[0,0,1],
   DECRYPT:[0,1,1], READ:[0,1,2], STORE:[1,1,2], DELETE:[1,2,2]
 };
@@ -969,6 +993,22 @@ window.setEavesdropper = function(on){
   });
 };
 
+// ---- herald loss, mirroring RelayServer.herald_prob / max_attempts in
+// qchat_full_chain.py. In Python the herald is a real Bell-swap; here it's a
+// random draw per message. Normal ≈ the Python default; lossy makes retries
+// easy to see.
+let lossy = false;
+const HERALD_PROB_NORMAL = 0.85;
+const HERALD_PROB_LOSSY = 0.4;
+const MAX_ATTEMPTS = 8;
+
+window.setLossy = function(on){
+  lossy = on;
+  document.querySelectorAll('#loss-toggle .mode-btn').forEach(btn => {
+    btn.classList.toggle('active', (btn.dataset.loss === 'on') === on);
+  });
+};
+
 function randRange(min, max){ return min + Math.random() * (max - min); }
 
 // runs one key exchange for the message about to be sent, animating the
@@ -1012,17 +1052,21 @@ function tickerShow(ch, vec){
   ticker.innerHTML = '<span class="tick-char">' + glyph(ch) + '</span><span class="tick-arrow">→</span><span class="tick-vec">' + vec + '</span>';
 }
 function tickerIdle(){ ticker.innerHTML = '<span class="ticker-empty">— idle —</span>'; }
-function ledgerAdd(ch, idx, vec){
+// demo stand-in for the relay's per-trit (m1,m2) outcomes, e.g. "21 12 11 11"
+function demoCorrectionBits(){
+  return Array.from({length:4}, () => Math.floor(Math.random()*3) + '' + Math.floor(Math.random()*3)).join(' ');
+}
+function ledgerAdd(ch, idx, vec, bits){
   const row = document.createElement('div');
   row.className = 'ledger-row';
-  row.innerHTML = '<span class="lc">' + glyph(ch) + '</span><span class="li">' + idx + '</span><span class="lv">' + vec + '</span>';
+  row.innerHTML = '<span class="lc">' + glyph(ch) + '</span><span class="li">' + idx + '</span><span class="lv">' + vec + '</span><span class="lm" title="m1m2 per trit (demo values)">' + bits + '</span>';
   ledger.appendChild(row);
 }
 
 // ---- bob's mode: manual (types like alice) or ai (replies via Claude API) ----
 let bobMode = 'manual';
 const bobHistory = [];
-const BOB_SYSTEM_PROMPT = "You are Bob, chatting casually with Alice over a simulated quantum-encrypted messaging channel called qchat. Keep replies short \u2014 one or two sentences \u2014 casual and conversational, like a real text exchange. Don't mention that you're an AI unless asked directly.";
+const BOB_SYSTEM_PROMPT = "You are Bob, chatting casually with Alice over a simulated quantum-encrypted messaging channel called qchat. Keep replies short — one or two sentences — casual and conversational, like a real text exchange. Don't mention that you're an AI unless asked directly.";
 
 window.setBobMode = function(mode){
   bobMode = mode;
@@ -1059,10 +1103,10 @@ function setBobStatus(mode){
   dot.classList.remove('thinking', 'error');
   if(mode === 'thinking'){
     dot.classList.add('thinking');
-    text.textContent = 'composing\u2026';
+    text.textContent = 'composing…';
   } else if(mode === 'error'){
     dot.classList.add('error');
-    text.textContent = 'reply failed \u2014 check api key';
+    text.textContent = 'reply failed — check api key';
   } else {
     text.textContent = 'online';
   }
@@ -1129,14 +1173,38 @@ async function transmit(from, rawText){
   if(detected){
     ticker.innerHTML = '<span class="ticker-empty" style="color:var(--rust);">eve caught — key discarded</span>';
     setIjkBadge(fromIjkEl, 'OFF');
-    addBubble(toLog, '\u26A0 intercepted — QBER ' + targetQber.toFixed(1) + '% exceeded the ' + QBER_THRESHOLD + '% threshold, key discarded, message never left the relay', 'blocked');
+    addBubble(toLog, '⚠ intercepted — QBER ' + targetQber.toFixed(1) + '% exceeded the ' + QBER_THRESHOLD + '% threshold, key discarded, message never left the relay', 'blocked');
     await sleep(1600);
     tickerIdle();
     return null;
   }
 
+  // SEND_ATTEMPT -> (FAIL -> RETRY -> SEND_ATTEMPT)* -> HERALD_OK, same loop
+  // as write_encrypt_send. Each failed herald means nothing was delivered.
+  const heraldProb = lossy ? HERALD_PROB_LOSSY : HERALD_PROB_NORMAL;
+  let attempts = 1;
   setIjkBadge(fromIjkEl, 'SEND_ATTEMPT');
-  await sleep(200);
+  ticker.innerHTML = '<span class="ticker-empty">bell-swap · attempt 1</span>';
+  await sleep(240);
+  while(Math.random() >= heraldProb){
+    ticker.innerHTML = '<span class="ticker-empty" style="color:var(--rust);">no herald · attempt ' + attempts + '</span>';
+    setIjkBadge(fromIjkEl, 'SEND_HERALD_FAIL');
+    await sleep(320);
+    if(attempts >= MAX_ATTEMPTS){
+      setIjkBadge(fromIjkEl, 'OFF');
+      addBubble(toLog, '⚠ herald failed ' + MAX_ATTEMPTS + ' times in a row — send aborted, nothing delivered', 'blocked');
+      await sleep(1600);
+      tickerIdle();
+      return null;
+    }
+    setIjkBadge(fromIjkEl, 'SEND_RETRY');
+    await sleep(240);
+    attempts++;
+    setIjkBadge(fromIjkEl, 'SEND_ATTEMPT');
+    ticker.innerHTML = '<span class="ticker-empty">bell-swap · attempt ' + attempts + '</span>';
+    await sleep(240);
+  }
+
   setIjkBadge(fromIjkEl, 'SEND_HERALD_OK');
   await sleep(200);
   setIjkBadge(fromIjkEl, 'SEND_COMPLETE');
@@ -1147,13 +1215,13 @@ async function transmit(from, rawText){
   setIjkBadge(toIjkEl, 'RECEIVE_CONFIRMED');
 
   ledger.innerHTML = '';
-  const bubble = addBubble(toLog, '\u00A0', 'theirs');
+  const bubble = addBubble(toLog, ' ', 'theirs');
   let received = '';
 
   for(const ch of text){
     const { idx, vec } = encodeChar(ch);
     tickerShow(ch, vec);
-    ledgerAdd(ch, idx, vec);
+    ledgerAdd(ch, idx, vec, demoCorrectionBits());
     await sleep(160);
     received += decodeIndex(idx);
     bubble.textContent = received;

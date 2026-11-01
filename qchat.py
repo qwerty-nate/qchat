@@ -1,3 +1,5 @@
+import random
+
 import cirq
 
 # ── Encoding library ──────────────────────────────────────────────────────────
@@ -38,17 +40,20 @@ VEC_TO_CHAR = {v: k for k, v in CHAR_TO_VEC.items()}
 
 # ── Signals ───────────────────────────────────────────────────────────────────
 # Confirmed IJK tree (forward-only, single-qutrit-flip transitions, cyclic
-# mod-3) -- canonical source: qchat_full_chain.py STATES dict. Pulled in here
-# so this simplified client's ijk vectors stay in sync with the real tree
-# instead of drifting (READ and STORE previously disagreed with it, and plain
-# SEND was a stand-in for the herald/ack sub-states below).
+# mod-3, every hop exactly +1) -- canonical source: qchat_full_chain.py STATES
+# dict. Pulled in here so this simplified client's ijk vectors stay in sync
+# with the real tree instead of drifting.
 OFF                = [0, 0, 0]   # 000
 ON_SCAN            = [1, 0, 0]   # 100
 WRITE              = [1, 1, 0]   # 110
 ENCRYPT            = [1, 1, 1]   # 111
-SEND_ATTEMPT       = [2, 1, 1]   # 211 -- photon emitted, BSM in flight
+SEND_ATTEMPT       = [2, 1, 1]   # 211 -- photons emitted, BSM in flight
 SEND_HERALD_OK     = [2, 2, 1]   # 221 -- BSM heralded success (send-side ack)
-SEND_COMPLETE      = [2, 2, 2]   # 222 -- correction bits transmitted, send done
+SEND_COMPLETE      = [2, 2, 2]   # 222 -- raw qutrits + correction bits shipped
+SEND_HERALD_FAIL   = [2, 1, 2]   # 212 -- BSM didn't herald, nothing delivered
+SEND_RETRY         = [2, 1, 0]   # 210 -- cooldown hop. FAIL -> ATTEMPT would be
+                                 #        k: 2 -> 1, a -1 step; going k: 2 -> 0 -> 1
+                                 #        keeps every hop +1
 RECEIVE            = [1, 0, 1]   # 101
 AWAITING_ACK_RECV  = [2, 0, 1]   # 201 -- waiting on classical correction bits
 RECEIVE_CONFIRMED  = [0, 0, 1]   # 001 -- correction bits received
@@ -57,17 +62,18 @@ READ               = [0, 1, 2]   # 012
 STORE              = [1, 1, 2]   # 112
 DELETE             = [1, 2, 2]   # 122
 
-# Herald failure branch -- not yet wired into send() below. Real behavior
-# would retry from SEND_ATTEMPT instead of advancing to SEND_COMPLETE.
-SEND_HERALD_FAIL   = [2, 1, 2]   # 212
-
 # ── Client class ──────────────────────────────────────────────────────────────
 class QutritClient:
-    def __init__(self, name, member_id):
+    def __init__(self, name, member_id, herald_prob=1.0, seed=None):
         self.name = name
         self.member_id = member_id  # value for 'a' qutrit: 0, 1, or 2
         self.buffer = []
         self.channel = None  # set after both clients created
+
+        # Chance one send attempt heralds success. 1.0 = lossless (original
+        # behaviour); lower values exercise the FAIL -> RETRY loop.
+        self.herald_prob = herald_prob
+        self.rng = random.Random(seed)
 
         # State machine qutrits
         self.i = cirq.NamedQid(f'i_{name}', dimension=3)
@@ -97,7 +103,7 @@ class QutritClient:
                 gates.append(cirq.XPowGate(dimension=3, exponent=val).on(qutrit))
         return gates
 
-    def _set_a(self): #Assigns member_id to conversation participant via qutrit a
+    def _set_a(self):
         """Load member_id into a qutrit."""
         if self.member_id != 0:
             return [cirq.XPowGate(dimension=3, exponent=self.member_id).on(self.a)]
@@ -134,8 +140,14 @@ class QutritClient:
 
     # ── Operations ────────────────────────────────────────────────────────────
     def write(self, char):
-        """WRITE (110): compose a character into bcde."""
-        vec = CHAR_TO_VEC.get(char)
+        """WRITE (110): compose a character into bcde.
+
+        Encoding keys are lowercase (see CHAR_TO_VEC above), so normalize
+        case here -- otherwise any capitalized input (e.g. 'H') raises
+        ValueError even though the character is representable. Matches the
+        existing char.lower() precedent in qchat_keyboard.py.
+        """
+        vec = CHAR_TO_VEC.get(char.lower())
         if vec is None:
             raise ValueError(f"'{char}' not in encoding library")
         gates = self._set_ijk(WRITE) + self._set_a() + \
@@ -143,19 +155,37 @@ class QutritClient:
         _, _, bcde = self._run(gates, f"WRITE '{char}'")
         return bcde
 
-    def send(self, bcde_vec):
-        """SEND_ATTEMPT (211): transfer bcde vector to the other client's RECEIVE.
+    def send(self, bcde_vec, max_attempts=8):
+        """SEND_ATTEMPT (211) -> herald loop -> SEND_COMPLETE (222), then
+        transfer the bcde vector to the other client's RECEIVE.
 
-        NOTE: this collapses straight to a transfer, same as before -- the
-        SEND_HERALD_OK/SEND_COMPLETE handshake from the confirmed tree isn't
-        simulated here yet (see qchat_full_chain.py for that placeholder walk).
+        Each failed herald walks SEND_HERALD_FAIL -> SEND_RETRY -> back to
+        SEND_ATTEMPT; after max_attempts failures the send aborts.
+
+        NOTE: this simplified client has no real Bell-swap -- the herald is a
+        coin flip and no correction bits travel with the vector. The real
+        BSM, the (m1,m2) bits and the Z/X/N correction live in
+        qchat_full_chain.py.
         """
-        gates = self._set_ijk(SEND_ATTEMPT) + self._set_a()
-        for qutrit, val in zip([self.b, self.c, self.d, self.e], bcde_vec):
-            val = int(val)
-            if val != 0:
-                gates.append(cirq.XPowGate(dimension=3, exponent=val).on(qutrit))
-        _, _, bcde = self._run(gates, f"SEND_ATTEMPT  vec={bcde_vec}")
+        attempts = 0
+        while True:
+            attempts += 1
+            gates = self._set_ijk(SEND_ATTEMPT) + self._set_a()
+            for qutrit, val in zip([self.b, self.c, self.d, self.e], bcde_vec):
+                val = int(val)
+                if val != 0:
+                    gates.append(cirq.XPowGate(dimension=3, exponent=val).on(qutrit))
+            self._run(gates, f"SEND_ATTEMPT  vec={bcde_vec}  (attempt {attempts})")
+
+            if self.rng.random() < self.herald_prob:
+                break
+            self._run(self._set_ijk(SEND_HERALD_FAIL) + self._set_a(), "SEND_HERALD_FAIL")
+            if attempts >= max_attempts:
+                raise RuntimeError(f"herald failed {max_attempts} times in a row -- send aborted")
+            self._run(self._set_ijk(SEND_RETRY) + self._set_a(), "SEND_RETRY")
+
+        self._run(self._set_ijk(SEND_HERALD_OK) + self._set_a(), "SEND_HERALD_OK")
+        self._run(self._set_ijk(SEND_COMPLETE) + self._set_a(), "SEND_COMPLETE")
         # Transfer vector over the simulated channel
         self.channel.receive(bcde_vec, sender_id=self.member_id)
 
@@ -165,6 +195,13 @@ class QutritClient:
                 self._load_vec_to_bcde(bcde_vec, RECEIVE)
         _, _, bcde = self._run(gates, f"RECEIVE vec={bcde_vec} from member={sender_id}")
         return bcde
+
+    def confirm_receive(self):
+        """AWAITING_ACK_RECV (201) -> RECEIVE_CONFIRMED (001): wait for the
+        classical correction bits, then mark them received. (Bits aren't
+        modeled here -- see the NOTE on send().)"""
+        self._run(self._set_ijk(AWAITING_ACK_RECV) + self._set_a(), "AWAITING_ACK_RECV")
+        self._run(self._set_ijk(RECEIVE_CONFIRMED) + self._set_a(), "RECEIVE_CONFIRMED")
 
     def read(self, bcde_vec):
         """READ (012): decode bcde vector to character."""
@@ -206,6 +243,7 @@ class QuantumChannel:
         recipient = self.client_b if sender_id == self.client_a.member_id \
                     else self.client_a
         bcde = recipient.receive(bcde_vec, sender_id)
+        recipient.confirm_receive()
         char = recipient.read(bcde)
         recipient.store(bcde)
 
@@ -216,9 +254,10 @@ if __name__ == '__main__':
     print(" Qutrit chat simulation")
     print("═" * 50)
 
-    # Create two clients with distinct member IDs
-    alice = QutritClient('alice', member_id=1)
-    bob   = QutritClient('bob',   member_id=2)
+    # Create two clients with distinct member IDs. herald_prob < 1 makes the
+    # send path hit the FAIL -> RETRY loop now and then.
+    alice = QutritClient('alice', member_id=1, herald_prob=0.7, seed=1)
+    bob   = QutritClient('bob',   member_id=2, herald_prob=0.7, seed=2)
     message_alice = input("Alice, enter your message: ")
     message_bob = input("Bob, enter your message: ")
 

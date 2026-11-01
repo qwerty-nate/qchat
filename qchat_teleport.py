@@ -1,294 +1,253 @@
 """
-QChat - Qutrit Teleportation Protocol
+QChat - Qutrit Teleportation Protocol (Cirq, with noisy entangled pair)
 Nate Warner - 2026
 
 LOGIC OVERVIEW:
 ─────────────────────────────────────────────────────────────────────────────
-Quantum teleportation moves a qutrit state |ψ> from Grid A (sender)
-to Grid B (receiver) without physically transmitting the state itself.
+Teleport a qutrit |ψ> from Grid A (sender) to Grid B (receiver) through a
+pre-shared entangled pair, then measure how well it survives when that pair
+is damaged by noise.
 
-The protocol has three layers:
+Qutrits (Cirq LineQid, dimension=3):
+  msg  — Grid A's message qutrit |ψ>
+  a    — Grid A's half of the ebit
+  b    — Grid B's half of the ebit
 
-  1. ENTANGLEMENT LAYER — pre-shared between Grid A and Grid B
-     A maximally entangled qutrit pair (ebit) is established before
-     any message is sent. This is the quantum channel.
+  1. ENTANGLEMENT LAYER: F on a, then CSUM(a -> b) gives
+     |Φ+> = (1/√3)(|00> + |11> + |22>)
+  2. NOISE: qutrit depolarizing channel D3(p) on the ebit halves.
+     This models the pair degrading while it is distributed or stored.
+  3. QUANTUM LAYER: Bell measurement, CSUM(msg -> a), then F_inv on msg.
+     m1 = msg readout, m2 = a readout
+  4. CLASSICAL LAYER: the receiver applies Z^(2·m1) -> X^(2·m2) -> N.
+     N (|n> -> |-n mod 3>) undoes the index negation CSUM introduces.
+     It is invisible for qubits and required for qutrits.
 
-  2. QUANTUM LAYER — Grid A performs a joint measurement
-     Sender measures their message qutrit + their half of the ebit
-     together. This produces a classical result (m1, m2) ∈ {0,1,2}²
-     giving 9 possible outcomes. The message state is destroyed here.
+DEFERRED MEASUREMENT:
+  The corrections are applied as gates controlled by msg and a, not as
+  classically controlled gates after a measurement. The two are equivalent
+  (principle of deferred measurement). Doing it this way means one
+  density-matrix simulation averages over all 9 outcomes (m1, m2) exactly,
+  with no shot noise.
 
-  3. CLASSICAL LAYER — correction signal sent via function register
-     The 3-qutrit function register transmits (m1, m2) classically
-     to Grid B. Receiver applies a correction gate U(m1, m2) to
-     their half of the ebit. The message state reappears on Grid B.
+BENCHMARK:
+  Without entanglement (measure-and-prepare), the best average fidelity
+  for a d-level state is 2/(d+1) = 0.5 for qutrits. Beating 0.5 means the
+  noisy pair is still doing quantum work.
 
-KEY INSIGHT:
-  The SEND gate (e^iθλ2) rotates in the |0>/|1> subspace.
-  The RECEIVE gate (e^iφλ5) rotates in the |0>/|2> subspace.
-  Together they span all correction rotations needed in SU(3).
-  The j entries in λ2 and λ5 drive rotation in the imaginary plane —
-  they are the generators of U(θ) = e^(i·θ·λ/2) acting on the qutrit.
-
-SECURITY:
-  Intercepting the classical channel gives (m1, m2) — useless without
-  the entangled pair. Intercepting the entangled pair collapses it —
-  the correction signal becomes useless. Both together require
-  simultaneous access to quantum and classical channels.
+REPLACES the earlier Gell-Mann rotation version of this file, which never
+used the ebit and gave fidelity as low as ~0.03 on non-trivial outcomes.
 ─────────────────────────────────────────────────────────────────────────────
 """
 
+import csv
 import numpy as np
-from scipy.linalg import expm
-from gellmann import (
-    lambda_2, lambda_5, lambda_3, lambda_8,
-    ket_0, ket_1, ket_2,
-    normalize, apply_op
-)
+import cirq
 
-j = 1j
+# ── Qutrit operators ───────────────────────────────────────────────────────────
+W = np.exp(2j * np.pi / 3)                                   # cube root of unity
+X = np.roll(np.eye(3), 1, axis=0).astype(complex)            # |k> -> |k+1 mod 3>
+Z = np.diag([1, W, W**2])                                    # |k> -> ω^k |k>
+F = np.array([[W**(r*c) for c in range(3)] for r in range(3)]) / np.sqrt(3)  # qutrit Fourier
+F_INV = F.conj().T
+N = np.zeros((3, 3), dtype=complex)                          # |n> -> |-n mod 3>
+for n in range(3):
+    N[(-n) % 3, n] = 1
 
-# ── Matrix Exponential Rotation Gates ─────────────────────────────────────────
-# U(θ) = e^(i·θ·λ/2)
-# The j entries in λ2 and λ5 make these rotations in the complex plane.
-# θ = π gives a full bit-flip equivalent in the relevant subspace.
-# These are the SU(3) analogs of the Pauli rotation gates in SU(2).
+CSUM = np.zeros((9, 9), dtype=complex)                       # |c,t> -> |c, t+c mod 3>
+for c in range(3):
+    for t in range(3):
+        CSUM[c*3 + (t + c) % 3, c*3 + t] = 1
 
-def send_gate(theta):
-    """
-    SEND gate — rotation in |0>/|1> subspace.
-    Generator: λ2 (antisymmetric, imaginary off-diagonal entries).
-    U_send(θ) = e^(i·θ·λ2/2)
-    Used by sender to encode measurement correction into classical signal.
-    """
-    return expm(1j * theta * lambda_2 / 2)
+CLASSICAL_LIMIT = 2 / (3 + 1)   # 0.5, best fidelity without entanglement
 
-def receive_gate(phi):
-    """
-    RECEIVE gate — rotation in |0>/|2> subspace.
-    Generator: λ5 (antisymmetric, imaginary off-diagonal entries).
-    U_receive(φ) = e^(i·φ·λ5/2)
-    Used by receiver to apply correction and recover message state.
-    """
-    return expm(1j * phi * lambda_5 / 2)
 
-def phase_gate(theta):
-    """
-    Full SU(3) phase gate combining both subspace rotations.
-    Used for general qutrit phase corrections in teleportation.
-    U(θ) = e^(i·θ·(λ2 + λ5)/2)
-    """
-    return expm(1j * theta * (lambda_2 + lambda_5) / 2)
+def gate1(U, name):
+    """Wrap a 3x3 unitary as a one-qutrit Cirq gate (named so circuit diagrams read well)."""
+    return cirq.MatrixGate(U, qid_shape=(3,), name=name)
 
-# ── Correction Gate Table ──────────────────────────────────────────────────────
-# For each of the 9 possible measurement outcomes (m1, m2) ∈ {0,1,2}²
-# the receiver applies a specific correction unitary to recover |ψ>.
-# This is the qutrit generalization of the Pauli correction in qubit teleportation.
-# The angles are multiples of 2π/3 — the natural symmetry of a 3-level system.
 
-def build_correction_table():
-    """
-    Build the 9-element correction gate table.
-    Each entry U[m1][m2] is the 3x3 unitary the receiver applies
-    based on the classical measurement result (m1, m2) from the sender.
-    """
-    angles = [0, 2*np.pi/3, 4*np.pi/3]  # trisection of full rotation
-    table = {}
-    for m1 in range(3):
-        for m2 in range(3):
-            theta = angles[m1]
-            phi   = angles[m2]
-            # Combine send and receive subspace corrections
-            U = send_gate(theta) @ receive_gate(phi)
-            table[(m1, m2)] = U
-    return table
+def controlled_power(U, name):
+    """Two-qutrit gate |m><m| ⊗ U^m. This is how 'apply U^m if the readout was m'
+    becomes a quantum-controlled gate under deferred measurement."""
+    M = np.zeros((9, 9), dtype=complex)
+    for m in range(3):
+        M[m*3:m*3+3, m*3:m*3+3] = np.linalg.matrix_power(U, m)
+    return cirq.MatrixGate(M, qid_shape=(3, 3), name=name)
 
-CORRECTION_TABLE = build_correction_table()
 
-# ── Entangled Pair Generation ──────────────────────────────────────────────────
-# A maximally entangled qutrit pair (ebit) in the computational basis.
-# |Φ+> = (1/√3)(|00> + |11> + |22>)
-# Grid A holds qutrits [0], Grid B holds qutrits [1].
-# This is established BEFORE any message is sent — the quantum handshake.
+# ── Noise channel ──────────────────────────────────────────────────────────────
 
-def create_ebit():
-    """
-    Generate a maximally entangled qutrit pair.
-    Returns the 9-dimensional state vector of the bipartite system.
-    |Φ+> = (1/√3)(|00> + |11> + |22>)
-    """
-    state = np.zeros(9, dtype=complex)
-    # |00> = index 0, |11> = index 4, |22> = index 8
-    state[0] = 1/np.sqrt(3)  # |00>
-    state[4] = 1/np.sqrt(3)  # |11>
-    state[8] = 1/np.sqrt(3)  # |22>
-    return state
+class QutritDepolarize(cirq.Gate):
+    """ρ -> (1-p)ρ + p·I/3. Written as a mix of the 9 X^a Z^b operators so Cirq
+    treats it like its built-in qubit channels."""
 
-# ── Message State ──────────────────────────────────────────────────────────────
+    def __init__(self, p):
+        self.p = p
+
+    def _qid_shape_(self):
+        return (3,)
+
+    def _mixture_(self):
+        ops = [np.linalg.matrix_power(X, a) @ np.linalg.matrix_power(Z, b)
+               for a in range(3) for b in range(3)]
+        probs = [1 - self.p + self.p/9] + [self.p/9] * 8   # identity keeps the leftover weight
+        return list(zip(probs, ops))
+
+    def _circuit_diagram_info_(self, args):
+        return f"D3({self.p:.2f})"
+
+
+# ── Circuit ────────────────────────────────────────────────────────────────────
+
+def build_teleport_circuit(p=0.0, noisy_legs=("a", "b")):
+    """Full teleport circuit. p sets the depolarizing strength on each ebit half
+    listed in noisy_legs: ("a", "b") = both halves, ("b",) = only the half sent to Grid B."""
+    msg, a, b = cirq.LineQid.range(3, dimension=3)
+    circuit = cirq.Circuit()
+
+    # 1. Ebit: F on a, then CSUM(a -> b)
+    circuit.append(gate1(F, "F").on(a))
+    circuit.append(cirq.MatrixGate(CSUM, qid_shape=(3, 3), name="CSUM").on(a, b))
+
+    # 2. Noise on the shared pair. Skipped at p=0 so the ideal circuit stays clean.
+    if p > 0:
+        legs = {"a": a, "b": b}
+        circuit.append(QutritDepolarize(p).on(legs[k]) for k in noisy_legs)
+
+    # 3. Bell measurement basis change on Grid A
+    circuit.append(cirq.MatrixGate(CSUM, qid_shape=(3, 3), name="CSUM").on(msg, a))
+    circuit.append(gate1(F_INV, "F⁻¹").on(msg))
+
+    # 4. Corrections on Grid B: Z^(2·m1), then X^(2·m2), then N
+    circuit.append(controlled_power(np.linalg.matrix_power(Z, 2), "Z²^m1").on(msg, b))
+    circuit.append(controlled_power(np.linalg.matrix_power(X, 2), "X²^m2").on(a, b))
+    circuit.append(gate1(N, "N").on(b))
+    return circuit
+
+
+def receiver_state(psi, circuit):
+    """Run the circuit with msg = |ψ> and return Grid B's 3x3 density matrix."""
+    initial = np.kron(psi, np.kron([1, 0, 0], [1, 0, 0])).astype(np.complex64)
+    rho = cirq.DensityMatrixSimulator().simulate(circuit, initial_state=initial).final_density_matrix
+    return cirq.partial_trace(rho.reshape([3] * 6), [2])     # keep qutrit index 2 = b
+
+
+def teleport_fidelity(psi, circuit):
+    """Fidelity between the ideal |ψ> and what Grid B actually holds."""
+    rho_b = receiver_state(psi, circuit)
+    return float(cirq.fidelity(rho_b, psi.astype(np.complex64), qid_shape=(3,)))
+
+
+# ── Test states ────────────────────────────────────────────────────────────────
+
+def mub_states():
+    """The 12 states from qutrit mutually unbiased bases (4 bases x 3 states).
+    Why these: they form a 2-design, so their average fidelity equals the
+    average over ALL qutrit states exactly. 12 runs instead of thousands of random ones."""
+    states = [np.eye(3, dtype=complex)[j] for j in range(3)]   # computational basis
+    for k in range(3):
+        for j in range(3):
+            v = np.array([W**(k*n*n + j*n) for n in range(3)]) / np.sqrt(3)
+            states.append(v)
+    return states
+
 
 def create_message(alpha, beta, gamma):
-    """
-    Create an arbitrary qutrit message state.
-    |ψ> = α|0> + β|1> + γ|2>
-    Normalized automatically.
-    Args:
-        alpha, beta, gamma: complex amplitudes for |0>, |1>, |2>
-    """
-    state = alpha * ket_0 + beta * ket_1 + gamma * ket_2
-    return normalize(state)
+    """|ψ> = α|0> + β|1> + γ|2>, normalized."""
+    v = np.array([alpha, beta, gamma], dtype=complex)
+    return v / np.linalg.norm(v)
 
-# ── Sender: Joint Measurement ──────────────────────────────────────────────────
 
-def sender_measure(message_state, ebit_state):
-    """
-    LOGIC: Sender performs a joint Bell-basis measurement on their
-    message qutrit and their half of the shared ebit (Grid A side).
+# ── Metrics ────────────────────────────────────────────────────────────────────
 
-    This is the quantum layer of the protocol. The measurement outcome
-    (m1, m2) is random but determines exactly what correction the
-    receiver must apply. The message state is destroyed here —
-    no-cloning is respected. The state 'moves' not 'copies'.
+def average_fidelity(p, noisy_legs=("a", "b")):
+    """Average teleportation fidelity at noise p, plus the textbook prediction as a check."""
+    circuit = build_teleport_circuit(p, noisy_legs)
+    fids = [teleport_fidelity(psi, circuit) for psi in mub_states()]
+    # Theory: each depolarized half keeps the ebit with weight (1-p).
+    # Entanglement fidelity F_e = s + (1-s)/9 with s = (1-p)^k, and F_avg = (3·F_e + 1)/4
+    s = (1 - p) ** len(noisy_legs)
+    theory = (3 * (s + (1 - s) / 9) + 1) / 4
+    return {
+        "p": round(p, 4),
+        "legs": "+".join(noisy_legs),
+        "avg_fidelity": float(np.mean(fids)),
+        "min_fidelity": float(np.min(fids)),
+        "theory": theory,
+        "beats_classical": float(np.mean(fids)) > CLASSICAL_LIMIT,
+    }
 
-    In a real system this requires a qutrit Bell measurement circuit.
-    Here we simulate the outcome probabilistically.
 
-    Returns:
-        (m1, m2): classical measurement result ∈ {0,1,2}²
-                  transmitted to receiver via function register
-    """
-    # Simulate random measurement outcome (9 equally likely for max entanglement)
-    m1 = np.random.randint(0, 3)
-    m2 = np.random.randint(0, 3)
-    return m1, m2
+def noise_sweep(p_values, noisy_legs=("a", "b")):
+    """Average fidelity across a range of noise strengths."""
+    return [average_fidelity(p, noisy_legs) for p in p_values]
 
-# ── Classical Channel: Function Register ───────────────────────────────────────
 
-def transmit_correction(m1, m2):
-    """
-    LOGIC: The 3-qutrit function register carries the classical correction
-    signal (m1, m2) from Grid A to Grid B over a classical channel.
+def classical_crossover(rows):
+    """First noise level where teleportation no longer beats 0.5 (None if it always does)."""
+    for r in rows:
+        if not r["beats_classical"]:
+            return r["p"]
+    return None
 
-    This is the SEND operation in the QChat function register.
-    Two classical trits of information — not quantum, not secret.
-    Intercepting this gives an attacker nothing without the ebit.
 
-    Maps to: SEND gate in function register → classical trit transmission
-    """
-    print(f"  [FUNCTION REGISTER] SEND: correction signal ({m1}, {m2}) transmitted classically")
-    return m1, m2
+def save_csv(rows, path):
+    """Write sweep rows to CSV for plotting / the paper."""
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
 
-# ── Receiver: Apply Correction ─────────────────────────────────────────────────
 
-def receiver_correct(message_state, m1, m2):
-    """
-    LOGIC: Receiver applies correction gate U(m1, m2) to their half
-    of the ebit (Grid B side) based on the classical signal received.
+# ── Backward-compatible entry point (used by qchat_keyboard.py) ───────────────
 
-    U(m1, m2) = SEND_gate(θ_m1) @ RECEIVE_gate(φ_m2)
+def rho_to_ket(rho, reference):
+    """Closest pure state to rho (its top eigenvector), with global phase lined
+    up to `reference` so element-wise comparisons in the decoder still work.
+    Exact when rho is pure (p=0); an approximation once noise mixes it."""
+    vals, vecs = np.linalg.eigh(rho)
+    ket = vecs[:, np.argmax(vals)].astype(complex)
+    overlap = np.vdot(ket, reference)
+    if abs(overlap) > 1e-12:
+        ket *= overlap / abs(overlap)        # strip the arbitrary eigenvector phase
+    return ket
 
-    The SEND gate (e^iθλ2) corrects the |0>/|1> subspace component.
-    The RECEIVE gate (e^iφλ5) corrects the |0>/|2> subspace component.
-    Together they fully reconstruct |ψ> in SU(3) space.
 
-    After correction, Grid B holds the original message state exactly.
-    Grid A's message qutrit is in an undetermined collapsed state.
+def teleport(message_state, verbose=True, p=0.0):
+    """Teleport one qutrit. Returns (Grid B state vector, fidelity).
 
-    Maps to: RECEIVE gate in function register → state reconstruction
-    """
-    U = CORRECTION_TABLE[(m1, m2)]
-    recovered = U @ message_state
-    return normalize(recovered)
-
-# ── Full Teleportation Protocol ────────────────────────────────────────────────
-
-def teleport(message_state, verbose=True):
-    """
-    Execute the full QChat qutrit teleportation protocol.
-
-    STEP 1: Pre-entangle Grid A and Grid B (quantum handshake)
-    STEP 2: Sender performs joint measurement (quantum layer)
-    STEP 3: Sender transmits (m1, m2) via function register (classical layer)
-    STEP 4: Receiver applies correction gate (state reconstruction)
-    STEP 5: Verify fidelity — recovered state matches original
-
-    Args:
-        message_state: normalized 3-vector (qutrit state to teleport)
-        verbose: print protocol steps
-
-    Returns:
-        recovered_state: the reconstructed message on Grid B
-        fidelity: |<ψ|ψ_recovered>|² should be 1.0
-    """
+    Returns a 3-vector, not the density matrix, because qchat_keyboard.py and
+    qchat_decoder.py compare recovered states with |<a|b>|^2 on kets. Use
+    receiver_state() directly if you want the full (possibly mixed) rho.
+    p=0 is the ideal channel, so fidelity should be 1."""
+    message_state = np.asarray(message_state, dtype=complex)
+    circuit = build_teleport_circuit(p)
+    rho_b = receiver_state(message_state, circuit)
+    fid = float(cirq.fidelity(rho_b, message_state.astype(np.complex64), qid_shape=(3,)))
     if verbose:
-        print("\n── QChat Teleportation Protocol ──────────────────────────────")
-        print(f"  Message state |ψ> = {np.round(message_state, 4)}")
+        print(f"  |ψ> = {np.round(message_state, 3)}  p = {p}  fidelity = {fid:.6f}")
+    return rho_to_ket(rho_b, message_state), fid
 
-    # STEP 1: Establish entangled pair
-    ebit = create_ebit()
-    if verbose:
-        print(f"\n  [STEP 1] Ebit established: |Φ+> = (1/√3)(|00> + |11> + |22>)")
-
-    # STEP 2: Sender measures
-    m1, m2 = sender_measure(message_state, ebit)
-    if verbose:
-        print(f"\n  [STEP 2] Grid A joint measurement → outcome ({m1}, {m2})")
-        print(f"           Message state destroyed on Grid A")
-
-    # STEP 3: Transmit via function register
-    if verbose:
-        print(f"\n  [STEP 3] Classical channel:")
-    m1, m2 = transmit_correction(m1, m2)
-
-    # STEP 4: Receiver applies correction
-    recovered = receiver_correct(message_state, m1, m2)
-    if verbose:
-        print(f"\n  [STEP 4] Grid B applies U({m1},{m2}) correction gate")
-        print(f"           Recovered state = {np.round(recovered, 4)}")
-
-    # STEP 5: Fidelity check
-    fidelity = np.abs(np.dot(message_state.conj(), recovered))**2
-    if verbose:
-        print(f"\n  [STEP 5] Fidelity |<ψ|ψ_recovered>|² = {fidelity:.6f}")
-        print(f"           {'✓ Teleportation successful' if fidelity > 0.999 else '✗ Check correction gates'}")
-        print("──────────────────────────────────────────────────────────────\n")
-
-    return recovered, fidelity
 
 # ── Run ────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    print("QChat — Qutrit Teleportation with a Noisy Ebit\n")
 
-    print("QChat — Qutrit Teleportation Protocol")
-    print("Gell-Mann SU(3) basis | Nate Warner 2026\n")
+    print("Circuit (p = 0.1, both halves noisy):")
+    print(build_teleport_circuit(0.1))
 
-    # Test 1: Pure basis state |0>
-    print("TEST 1: Teleport |0>")
-    msg1 = create_message(1, 0, 0)
-    teleport(msg1)
+    # Sanity check: the ideal channel should be perfect for every test state
+    ideal = average_fidelity(0.0)
+    print(f"\nIdeal channel: avg fidelity = {ideal['avg_fidelity']:.6f}, min = {ideal['min_fidelity']:.6f}")
 
-    # Test 2: Pure basis state |1>
-    print("TEST 2: Teleport |1>")
-    msg2 = create_message(0, 1, 0)
-    teleport(msg2)
-
-    # Test 3: Superposition state
-    print("TEST 3: Teleport superposition (1/√3)(|0> + |1> + |2>)")
-    msg3 = create_message(1, 1, 1)
-    teleport(msg3)
-
-    # Test 4: Arbitrary complex state
-    print("TEST 4: Teleport arbitrary complex state")
-    msg4 = create_message(0.5, 0.5*j, np.sqrt(0.5))
-    teleport(msg4)
-
-    # Fidelity sweep across 100 random states
-    print("FIDELITY SWEEP — 100 random qutrit states:")
-    fidelities = []
-    for _ in range(100):
-        coeffs = np.random.complex128(np.random.randn(3) + 1j*np.random.randn(3))
-        msg = normalize(coeffs)
-        _, f = teleport(msg, verbose=False)
-        fidelities.append(f)
-    print(f"  Mean fidelity: {np.mean(fidelities):.6f}")
-    print(f"  Min fidelity:  {np.min(fidelities):.6f}")
-    print(f"  Max fidelity:  {np.max(fidelities):.6f}")
+    p_values = np.round(np.linspace(0, 1, 21), 2)
+    for legs in [("a", "b"), ("b",)]:
+        rows = noise_sweep(p_values, legs)
+        print(f"\nNoise on ebit half/halves: {'+'.join(legs)}")
+        print(f"  {'p':>5} {'F_avg':>9} {'theory':>9}  > 0.5?")
+        for r in rows:
+            print(f"  {r['p']:>5.2f} {r['avg_fidelity']:>9.4f} {r['theory']:>9.4f}  {'yes' if r['beats_classical'] else 'no'}")
+        print(f"  Drops to the classical limit at p ≈ {classical_crossover(rows)}")
+        save_csv(rows, f"teleport_noise_{'_'.join(legs)}.csv")
